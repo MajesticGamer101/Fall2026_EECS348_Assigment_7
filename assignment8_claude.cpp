@@ -9,13 +9,19 @@
 // object, table-definition objects, a schema-builder object, query objects,
 // and a query-runner object. main() only wires them together.
 //
+// Uses MySQL Connector/C++ (the JDBC-style API in the cppconn headers).
+//
 // Build (Linux / EECS cycle servers):
-//   g++ -std=c++17 -o assignment8 assignment8_claude.cpp $(mysql_config --cflags --libs)
+//   g++ -std=c++17 -o assignment8 assignment8_claude.cpp -lmysqlcppconn
 // Run:
 //   ./assignment8
 //   (you will be prompted for host, username, password and database)
 
-#include <mysql.h>
+#include <mysql_driver.h>
+#include <mysql_connection.h>
+#include <cppconn/statement.h>
+#include <cppconn/resultset.h>
+#include <cppconn/exception.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -111,75 +117,69 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// MySqlConnection: owns the MYSQL handle. Opens it in the constructor and
-// closes it in the destructor, so the connection cannot leak.
+// MySqlConnection: owns the Connector/C++ connection. It is opened in the
+// constructor and closed automatically by unique_ptr, so it cannot leak.
 // ---------------------------------------------------------------------------
 class MySqlConnection {
 public:
-    explicit MySqlConnection(const ConnectionSettings& settings) : handle_(mysql_init(nullptr)) {
-        if (handle_ == nullptr) {
-            throw std::runtime_error("mysql_init failed (out of memory)");
-        }
-        if (mysql_real_connect(handle_, settings.host.c_str(), settings.user.c_str(),
-                               settings.password.c_str(), settings.database.c_str(),
-                               settings.port, nullptr, 0) == nullptr) {
-            std::string message = "Could not connect to MySQL: ";
-            message += mysql_error(handle_);
-            mysql_close(handle_);
-            throw std::runtime_error(message);
+    explicit MySqlConnection(const ConnectionSettings& settings) {
+        try {
+            sql::mysql::MySQL_Driver* driver = sql::mysql::get_mysql_driver_instance();
+            std::string url = "tcp://" + settings.host + ":" + std::to_string(settings.port);
+            connection_.reset(driver->connect(url, settings.user, settings.password));
+            connection_->setSchema(settings.database);
+        } catch (const sql::SQLException& e) {
+            throw std::runtime_error(describe("Could not connect to MySQL", e));
         }
     }
-
-    ~MySqlConnection() { mysql_close(handle_); }
 
     MySqlConnection(const MySqlConnection&) = delete;
     MySqlConnection& operator=(const MySqlConnection&) = delete;
 
     // Run a statement that does not return rows (CREATE, INSERT, UPDATE, ...).
     void execute(const std::string& sql) {
-        if (mysql_query(handle_, sql.c_str()) != 0) {
-            throw std::runtime_error("SQL error: " + std::string(mysql_error(handle_)) +
-                                     "\n  in statement: " + sql);
+        try {
+            std::unique_ptr<sql::Statement> statement(connection_->createStatement());
+            statement->execute(sql);
+        } catch (const sql::SQLException& e) {
+            throw std::runtime_error(describe("SQL error", e) + "\n  in statement: " + sql);
         }
-        // Discard any result set so the connection is ready for the next call.
-        MYSQL_RES* result = mysql_store_result(handle_);
-        if (result != nullptr) mysql_free_result(result);
     }
 
     // Run a SELECT and copy its rows into a ResultTable.
     ResultTable select(const std::string& sql) {
-        if (mysql_query(handle_, sql.c_str()) != 0) {
-            throw std::runtime_error("SQL error: " + std::string(mysql_error(handle_)) +
-                                     "\n  in statement: " + sql);
-        }
+        try {
+            std::unique_ptr<sql::Statement> statement(connection_->createStatement());
+            std::unique_ptr<sql::ResultSet> result(statement->executeQuery(sql));
 
-        MYSQL_RES* result = mysql_store_result(handle_);
-        if (result == nullptr) {
-            throw std::runtime_error("Query returned no result set: " + sql);
-        }
-
-        ResultTable table;
-        unsigned int fieldCount = mysql_num_fields(result);
-        MYSQL_FIELD* fields = mysql_fetch_fields(result);
-        for (unsigned int i = 0; i < fieldCount; ++i) {
-            table.addColumn(fields[i].name);
-        }
-
-        MYSQL_ROW row;
-        while ((row = mysql_fetch_row(result)) != nullptr) {
-            std::vector<std::string> cells;
-            for (unsigned int i = 0; i < fieldCount; ++i) {
-                cells.emplace_back(row[i] != nullptr ? row[i] : "NULL");
+            ResultTable table;
+            sql::ResultSetMetaData* meta = result->getMetaData();  // owned by result
+            unsigned int columnCount = meta->getColumnCount();
+            for (unsigned int i = 1; i <= columnCount; ++i) {  // columns are 1-based
+                table.addColumn(meta->getColumnLabel(i));
             }
-            table.addRow(cells);
-        }
 
-        mysql_free_result(result);
-        return table;
+            while (result->next()) {
+                std::vector<std::string> cells;
+                for (unsigned int i = 1; i <= columnCount; ++i) {
+                    cells.emplace_back(result->isNull(i) ? std::string("NULL")
+                                                         : std::string(result->getString(i)));
+                }
+                table.addRow(cells);
+            }
+            return table;
+        } catch (const sql::SQLException& e) {
+            throw std::runtime_error(describe("SQL error", e) + "\n  in statement: " + sql);
+        }
     }
 
 private:
-    MYSQL* handle_;
+    std::unique_ptr<sql::Connection> connection_;
+
+    static std::string describe(const std::string& prefix, const sql::SQLException& e) {
+        return prefix + ": " + e.what() + " (MySQL error code " +
+               std::to_string(e.getErrorCode()) + ", SQLState " + e.getSQLState() + ")";
+    }
 };
 
 // ---------------------------------------------------------------------------
