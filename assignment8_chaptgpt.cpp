@@ -1,390 +1,662 @@
 
+// Assignment 7 - ChatGPT-generated solution
+
 #include <iostream>
 #include <iomanip>
-#include <fstream>
-#include <sstream>
 #include <string>
 #include <vector>
 #include <memory>
+#include <algorithm>
+#include <mysql.h>
 #include <stdexcept>
-
-#include <mysql_driver.h>
-#include <mysql_connection.h>
-#include <cppconn/statement.h>
-#include <cppconn/resultset.h>
-#include <cppconn/resultset_metadata.h>
-#include <cppconn/exception.h>
 
 using namespace std;
 
-// Handles the MySQL database connection
+// Handles MySQL connection and query execution
 class Database {
 private:
-    sql::mysql::MySQL_Driver* driver;
-    unique_ptr<sql::Connection> connection;
+    unique_ptr<MYSQL, decltype(&mysql_close)> connection{
+        mysql_init(nullptr), mysql_close
+    };
+
+    void separator(const vector<size_t>& widths) {
+        cout << '+';
+
+        for (size_t w : widths) {
+            cout << string(w + 2, '-') << '+';
+        }
+
+        cout << '\n';
+    }
+
+    void printRow(const vector<string>& row,
+                  const vector<size_t>& widths) {
+        cout << '|';
+
+        for (size_t i = 0; i < row.size(); ++i) {
+            cout << ' ' << left
+                 << setw(static_cast<int>(widths[i]))
+                 << row[i] << " |";
+        }
+
+        cout << '\n';
+    }
 
 public:
-    Database(string host, string username,
-             string password, string database) {
+    Database(const string& host,
+             const string& user,
+             const string& password,
+             const string& schema) {
 
-        driver = sql::mysql::get_mysql_driver_instance();
+        if (!connection) {
+            throw runtime_error("mysql_init failed");
+        }
 
-        connection.reset(
-            driver->connect(host, username, password)
-        );
+        if (!mysql_real_connect(
+                connection.get(),
+                host.c_str(),
+                user.c_str(),
+                password.c_str(),
+                schema.c_str(),
+                0, nullptr, 0)) {
 
-        connection->setSchema(database);
+            throw runtime_error(mysql_error(connection.get()));
+        }
 
-        cout << "Connected to MySQL successfully.\n";
+        cout << "Connected to MySQL successfully.\n\n";
     }
 
-    // Executes CREATE, INSERT, and UPDATE statements
+    // Execute SQL statement
     void execute(const string& query) {
-        unique_ptr<sql::Statement> stmt(
-            connection->createStatement()
-        );
-
-        stmt->execute(query);
+        if (mysql_query(connection.get(), query.c_str()) != 0) {
+            throw runtime_error(mysql_error(connection.get()));
+        }
     }
 
-    // Executes SELECT statements and displays results
+    // Execute SELECT and display results
     void displayResults(const string& query) {
-        unique_ptr<sql::Statement> stmt(
-            connection->createStatement()
+        execute(query);
+
+        unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+            mysql_store_result(connection.get()),
+            mysql_free_result
         );
 
-        unique_ptr<sql::ResultSet> result(
-            stmt->executeQuery(query)
-        );
+        if (!result) {
+            throw runtime_error(mysql_error(connection.get()));
+        }
 
-        sql::ResultSetMetaData* metadata =
-            result->getMetaData();
-
-        int columns = metadata->getColumnCount();
+        unsigned int n = mysql_num_fields(result.get());
+        MYSQL_FIELD* fields = mysql_fetch_fields(result.get());
 
         vector<string> headers;
         vector<size_t> widths;
         vector<vector<string>> rows;
 
-        // Retrieve column names
-        for (int i = 1; i <= columns; i++) {
-            string header =
-                metadata->getColumnLabel(i).asStdString();
-
-            headers.push_back(header);
-            widths.push_back(header.length());
+        // Get column names
+        for (unsigned int i = 0; i < n; ++i) {
+            headers.push_back(fields[i].name);
+            widths.push_back(headers.back().size());
         }
 
-        // Retrieve all rows and calculate column widths
-        while (result->next()) {
+        // Get all rows
+        MYSQL_ROW record;
+
+        while ((record = mysql_fetch_row(result.get())) != nullptr) {
             vector<string> row;
 
-            for (int i = 1; i <= columns; i++) {
-                string value;
+            unsigned long* lengths =
+                mysql_fetch_lengths(result.get());
 
-                if (result->isNull(i)) {
-                    value = "NULL";
-                } else {
-                    value = result->getString(i).asStdString();
-                }
+            for (unsigned int i = 0; i < n; ++i) {
+                string value = record[i]
+                    ? string(record[i], lengths[i])
+                    : "NULL";
 
+                widths[i] = max(widths[i], value.size());
                 row.push_back(value);
-
-                if (value.length() > widths[i - 1]) {
-                    widths[i - 1] = value.length();
-                }
             }
 
             rows.push_back(row);
         }
 
-        printSeparator(widths);
+        if (mysql_errno(connection.get())) {
+            throw runtime_error(mysql_error(connection.get()));
+        }
+
+        // Display formatted table
+        separator(widths);
         printRow(headers, widths);
-        printSeparator(widths);
+        separator(widths);
 
         for (const auto& row : rows) {
             printRow(row, widths);
         }
 
-        printSeparator(widths);
+        separator(widths);
 
         cout << rows.size() << " row(s) returned.\n\n";
-    }
-
-private:
-    void printSeparator(const vector<size_t>& widths) {
-        cout << "+";
-
-        for (size_t width : widths) {
-            cout << string(width + 2, '-') << "+";
-        }
-
-        cout << endl;
-    }
-
-    void printRow(const vector<string>& row,
-                  const vector<size_t>& widths) {
-
-        cout << "|";
-
-        for (size_t i = 0; i < row.size(); i++) {
-            cout << " "
-                 << left << setw(static_cast<int>(widths[i]))
-                 << row[i] << " |";
-        }
-
-        cout << endl;
     }
 };
 
 
-// Creates and initializes the five assignment tables
+// Creates and populates the five tables
 class TableManager {
 private:
     Database& db;
 
 public:
-    TableManager(Database& database) : db(database) {}
+    explicit TableManager(Database& database) : db(database) {}
 
-    void createTables(const string& filename) {
-        ifstream file(filename);
+    void createTables() {
 
-        if (!file.is_open()) {
-            throw runtime_error(
-                "Unable to open SQL file: " + filename
+        // Reset Assignment 7 tables only
+        db.execute("DROP TABLE IF EXISTS Enrollment7;");
+        db.execute("DROP TABLE IF EXISTS Offering7;");
+        db.execute("DROP TABLE IF EXISTS Faculty7;");
+        db.execute("DROP TABLE IF EXISTS Student7;");
+        db.execute("DROP TABLE IF EXISTS Course7;");
+
+        // =========================================
+        // Course Table
+        // =========================================
+
+        db.execute(R"SQL(
+            CREATE TABLE Course7 (
+                CourseNo CHAR(6),
+                CrsDesc VARCHAR(50),
+                CrsUnits INTEGER,
+                PRIMARY KEY (CourseNo)
             );
-        }
+        )SQL");
 
-        string line;
-        string statement;
-        char quote = '\0';
-        bool escaped = false;
+        db.execute(R"SQL(
+            INSERT INTO Course7 VALUES
+            ('FIN300', 'FUNDAMENTALS OF FINANCE', 4),
+            ('FIN450', 'PRINCIPLES OF INVESTMENTS', 4),
+            ('FIN480', 'CORPORATE FINANCE', 4),
+            ('IS320', 'FUNDAMENTALS OF BUSINESS PROGRAMMING', 4),
+            ('IS460', 'SYSTEMS ANALYSIS', 4),
+            ('IS470', 'BUSINESS DATA COMMUNICATIONS', 4),
+            ('IS480', 'FUNDAMENTALS OF DATABASE MANAGEMENT', 4);
+        )SQL");
 
-        // Read and execute SQL statements from the file
-        while (getline(file, line)) {
-            for (size_t i = 0; i < line.size(); i++) {
-                char ch = line[i];
+        // =========================================
+        // Student Table
+        // =========================================
 
-                // Skip single-line SQL comments
-                if (quote == '\0' &&
-                    ch == '-' &&
-                    i + 1 < line.size() &&
-                    line[i + 1] == '-') {
-                    break;
-                }
+        db.execute(R"SQL(
+            CREATE TABLE Student7 (
+                StdNo CHAR(11),
+                StdFirstName VARCHAR(50),
+                StdLastName VARCHAR(50),
+                StdCity VARCHAR(50),
+                StdState CHAR(2),
+                StdZip CHAR(10),
+                StdMajor CHAR(6),
+                StdClass CHAR(6),
+                StdGPA DECIMAL(3,2) DEFAULT 0,
+                PRIMARY KEY (StdNo)
+            );
+        )SQL");
 
-                if (quote == '\0' && ch == '#') {
-                    break;
-                }
+        db.execute(R"SQL(
+            INSERT INTO Student7 VALUES
+            ('123-45-6789', 'HOMER', 'WELLS',
+             'SEATTLE', 'WA', '98121-1111', 'IS', 'FR', 3.00),
 
-                if (escaped) {
-                    statement += ch;
-                    escaped = false;
-                    continue;
-                }
+            ('124-56-7890', 'BOB', 'NORBERT',
+             'BOTHELL', 'WA', '98011-2121', 'FIN', 'JR', 2.70),
 
-                if (quote != '\0' && ch == '\\') {
-                    statement += ch;
-                    escaped = true;
-                    continue;
-                }
+            ('234-56-7890', 'CANDY', 'KENDALL',
+             'TACOMA', 'WA', '99042-3321', 'ACCT', 'JR', 3.50),
 
-                if (ch == '\'' || ch == '"' || ch == '`') {
-                    if (quote == '\0') {
-                        quote = ch;
-                    } else if (quote == ch) {
-                        quote = '\0';
-                    }
-                }
+            ('345-67-8901', 'WALLY', 'KENDALL',
+             'SEATTLE', 'WA', '98123-1141', 'IS', 'SR', 2.80),
 
-                if (ch == ';' && quote == '\0') {
-                    if (statement.find_first_not_of(
-                            " \t\r\n") != string::npos) {
-                        db.execute(statement);
-                    }
+            ('456-78-9012', 'JOE', 'ESTRADA',
+             'SEATTLE', 'WA', '98121-2333', 'FIN', 'SR', 3.20),
 
-                    statement.clear();
-                } else {
-                    statement += ch;
-                }
-            }
+            ('567-89-0123', 'MARIAH', 'DODGE',
+             'SEATTLE', 'WA', '98114-0021', 'IS', 'JR', 3.60),
 
-            statement += '\n';
-        }
+            ('678-90-1234', 'TESS', 'DODGE',
+             'REDMOND', 'WA', '98116-2344', 'ACCT', 'SO', 3.30),
 
-        if (statement.find_first_not_of(" \t\r\n")
-            != string::npos) {
-            db.execute(statement);
-        }
+            ('789-01-2345', 'ROBERTO', 'MORALES',
+             'SEATTLE', 'WA', '98121-2212', 'FIN', 'JR', 2.50),
 
-        cout << "Assignment 7 tables initialized.\n\n";
+            ('876-54-3210', 'CRISTOPHER', 'COLAN',
+             'SEATTLE', 'WA', '98114-1332', 'IS', 'SR', 4.00),
+
+            ('890-12-3456', 'LUKE', 'BRAZZI',
+             'SEATTLE', 'WA', '98116-0021', 'IS', 'SR', 2.20),
+
+            ('901-23-4567', 'WILLIAM', 'PILGRIM',
+             'BOTHELL', 'WA', '98113-1885', 'IS', 'SO', 3.80);
+        )SQL");
+
+        // =========================================
+        // Faculty Table
+        // =========================================
+
+        db.execute(R"SQL(
+            CREATE TABLE Faculty7 (
+                FacNo CHAR(11),
+                FacFirstName VARCHAR(30),
+                FacLastName VARCHAR(30),
+                FacCity VARCHAR(30),
+                FacState CHAR(2),
+                FacDept CHAR(10),
+                FacRank CHAR(4),
+                FacSalary DECIMAL(10,2),
+                FacSupervisor CHAR(11),
+                FacHireDate DATE,
+                FacZipCode CHAR(10),
+                PRIMARY KEY (FacNo)
+            );
+        )SQL");
+
+        db.execute(R"SQL(
+            INSERT INTO Faculty7 VALUES
+            ('543-21-0987', 'VICTORIA', 'EMMANUEL',
+             'BOTHELL', 'WA', 'MS', 'PROF', 120000.00,
+             NULL, '2008-04-15', '98011-2242'),
+
+            ('765-43-2109', 'NICKI', 'MACON',
+             'BELLEVUE', 'WA', 'FIN', 'PROF', 65000.00,
+             NULL, '2009-04-11', '98015-9945'),
+
+            ('654-32-1098', 'LEONARD', 'FIBON',
+             'SEATTLE', 'WA', 'MS', 'ASSC', 70000.00,
+             '543-21-0987', '2006-05-01', '98121-0094'),
+
+            ('098-76-5432', 'LEONARD', 'VINCE',
+             'SEATTLE', 'WA', 'MS', 'ASST', 35000.00,
+             '654-32-1098', '2007-04-10', '98111-9921'),
+
+            ('876-54-3210', 'CRISTOPHER', 'COLAN',
+             'SEATTLE', 'WA', 'MS', 'ASST', 40000.00,
+             '654-32-1098', '2011-03-01', '98114-1332'),
+
+            ('987-65-4321', 'JULIA', 'MILLS',
+             'SEATTLE', 'WA', 'FIN', 'ASSC', 75000.00,
+             '765-43-2109', '2012-03-15', '98114-9954');
+        )SQL");
+
+        // =========================================
+        // Offering Table
+        // =========================================
+
+        db.execute(R"SQL(
+            CREATE TABLE Offering7 (
+                OfferNo INTEGER,
+                CourseNo CHAR(6),
+                OffTerm CHAR(6),
+                OffYear INTEGER,
+                OffLocation VARCHAR(30),
+                OffTime VARCHAR(10),
+                FacNo CHAR(11),
+                OffDays CHAR(6) DEFAULT 'MW',
+                PRIMARY KEY (OfferNo)
+            );
+        )SQL");
+
+        db.execute(R"SQL(
+            INSERT INTO Offering7 VALUES
+            (1111, 'IS320', 'SUMMER', 2020,
+             'BLM302', '10:30:00', NULL, 'MW'),
+
+            (1234, 'IS320', 'FALL', 2019,
+             'BLM302', '10:30:00', '098-76-5432', 'MW'),
+
+            (2222, 'IS460', 'SUMMER', 2019,
+             'BLM412', '13:30:00', NULL, 'TTH'),
+
+            (3333, 'IS320', 'SPRING', 2020,
+             'BLM214', '08:30:00', '098-76-5432', 'MW'),
+
+            (4321, 'IS320', 'FALL', 2019,
+             'BLM214', '15:30:00', '098-76-5432', 'TTH'),
+
+            (4444, 'IS320', 'WINTER', 2020,
+             'BLM302', '15:30:00', '543-21-0987', 'TTH'),
+
+            (5555, 'FIN300', 'WINTER', 2020,
+             'BLM207', '08:30:00', '765-43-2109', 'MW'),
+
+            (5678, 'IS480', 'WINTER', 2020,
+             'BLM302', '10:30:00', '987-65-4321', 'MW'),
+
+            (5679, 'IS480', 'SPRING', 2020,
+             'BLM412', '15:30:00', '876-54-3210', 'TTH'),
+
+            (6666, 'FIN450', 'WINTER', 2020,
+             'BLM212', '10:30:00', '987-65-4321', 'TTH'),
+
+            (7777, 'FIN480', 'SPRING', 2020,
+             'BLM305', '13:30:00', '765-43-2109', 'MW'),
+
+            (8888, 'IS320', 'SUMMER', 2020,
+             'BLM405', '13:30:00', '654-32-1098', 'MW'),
+
+            (9876, 'IS460', 'SPRING', 2020,
+             'BLM307', '13:30:00', '654-32-1098', 'TTH');
+        )SQL");
+
+        // =========================================
+        // Enrollment Table
+        // =========================================
+
+        db.execute(R"SQL(
+            CREATE TABLE Enrollment7 (
+                OfferNo INTEGER,
+                StdNo CHAR(11),
+                EnrGrade DECIMAL(3,2),
+                PRIMARY KEY (OfferNo, StdNo)
+            );
+        )SQL");
+
+        db.execute(R"SQL(
+            INSERT INTO Enrollment7 VALUES
+            (1234, '123-45-6789', 3.30),
+            (1234, '234-56-7890', 3.50),
+            (1234, '345-67-8901', 3.20),
+            (1234, '456-78-9012', 3.10),
+            (1234, '567-89-0123', 3.80),
+            (1234, '678-90-1234', 3.40),
+
+            (4321, '123-45-6789', 3.50),
+            (4321, '124-56-7890', 3.20),
+            (4321, '789-01-2345', 3.50),
+            (4321, '876-54-3210', 3.10),
+            (4321, '890-12-3456', 3.40),
+            (4321, '901-23-4567', 3.10),
+
+            (5555, '123-45-6789', 3.20),
+            (5555, '124-56-7890', 2.70),
+
+            (5678, '123-45-6789', 3.20),
+            (5678, '234-56-7890', 2.80),
+            (5678, '345-67-8901', 3.30),
+            (5678, '456-78-9012', 3.40),
+            (5678, '567-89-0123', 2.60),
+
+            (5679, '123-45-6789', 2.00),
+            (5679, '124-56-7890', 3.70),
+            (5679, '678-90-1234', 3.30),
+            (5679, '789-01-2345', 3.80),
+            (5679, '890-12-3456', 2.90),
+            (5679, '901-23-4567', 3.10),
+
+            (6666, '234-56-7890', 3.10),
+            (6666, '567-89-0123', 3.60),
+
+            (7777, '876-54-3210', 3.40),
+            (7777, '890-12-3456', 3.70),
+            (7777, '901-23-4567', 3.40),
+
+            (9876, '124-56-7890', 3.50),
+            (9876, '234-56-7890', 3.20),
+            (9876, '345-67-8901', 3.20),
+            (9876, '456-78-9012', 3.40),
+            (9876, '567-89-0123', 2.60),
+            (9876, '678-90-1234', 3.30),
+            (9876, '901-23-4567', 4.00),
+
+            (1111, '901-23-4567', 0.00);
+        )SQL");
+
+        cout << "All five tables created successfully.\n\n";
     }
 };
 
 
-// Contains the SQL queries for Assignment 7
+// Executes all twelve assignment queries
 class Assignment7 {
 private:
     Database& db;
 
     void runQuery(int number,
                   const string& description,
-                  const string& query) {
+                  const string& selectSQL,
+                  const string& changeSQL = "") {
 
-        cout << number << ". " << description << endl;
+        cout << number << ". " << description << '\n';
 
-        db.displayResults(query);
+        if (!changeSQL.empty()) {
+            db.execute(changeSQL);
+        }
+
+        db.displayResults(selectSQL);
     }
 
 public:
-    Assignment7(Database& database) : db(database) {}
+    explicit Assignment7(Database& database) : db(database) {}
 
+    // Query 1
     void query1() {
         runQuery(
             1,
             "Retrieve all student information for IS majors.",
-            "SELECT * FROM Student7 "
-            "WHERE StdMajor = 'IS';"
+            R"SQL(
+                SELECT *
+                FROM Student7
+                WHERE StdMajor = 'IS'
+                ORDER BY StdNo;
+            )SQL"
         );
     }
 
+    // Query 2
     void query2() {
         runQuery(
             2,
             "Retrieve student numbers of students enrolled "
             "in more than two courses.",
-            "SELECT StdNo FROM Enrollment7 "
-            "GROUP BY StdNo "
-            "HAVING COUNT(*) > 2;"
+            R"SQL(
+                SELECT StdNo
+                FROM Enrollment7
+                GROUP BY StdNo
+                HAVING COUNT(*) > 2
+                ORDER BY StdNo;
+            )SQL"
         );
     }
 
+    // Query 3
     void query3() {
         runQuery(
             3,
-            "List professors hired in 2010 or earlier.",
-            "SELECT FacFirstName, FacLastName "
-            "FROM Faculty7 "
-            "WHERE FacHireDate < '2011-01-01';"
+            "List first and last names of professors hired "
+            "in 2010 or earlier.",
+            R"SQL(
+                SELECT FacFirstName, FacLastName
+                FROM Faculty7
+                WHERE FacHireDate < '2011-01-01'
+                ORDER BY FacNo;
+            )SQL"
         );
     }
 
+    // Query 4
     void query4() {
         runQuery(
             4,
             "Retrieve course numbers offered in Summer 2020.",
-            "SELECT DISTINCT CourseNo FROM Offering7 "
-            "WHERE OffTerm = 'SUMMER' "
-            "AND OffYear = 2020;"
+            R"SQL(
+                SELECT DISTINCT CourseNo
+                FROM Offering7
+                WHERE OffTerm = 'SUMMER'
+                AND OffYear = 2020
+                ORDER BY CourseNo;
+            )SQL"
         );
     }
 
+    // Query 5
     void query5() {
         runQuery(
             5,
-            "List professors who live in Zip code 98114.",
-            "SELECT FacFirstName, FacLastName "
-            "FROM Faculty7 "
-            "WHERE LEFT(FacZipCode, 5) = '98114';"
+            "List first and last names of professors living "
+            "in ZIP code 98114.",
+            R"SQL(
+                SELECT FacFirstName, FacLastName
+                FROM Faculty7
+                WHERE FacZipCode LIKE '98114%'
+                ORDER BY FacNo;
+            )SQL"
         );
     }
 
+    // Query 6
     void query6() {
         runQuery(
             6,
-            "Retrieve the second-highest student GPA.",
-            "SELECT MAX(StdGPA) AS SecondHighestGPA "
-            "FROM Student7 "
-            "WHERE StdGPA < "
-            "(SELECT MAX(StdGPA) FROM Student7);"
+            "Retrieve the second-highest GPA.",
+            R"SQL(
+                SELECT MAX(StdGPA) AS SecondHighestGPA
+                FROM Student7
+                WHERE StdGPA < (
+                    SELECT MAX(StdGPA)
+                    FROM Student7
+                );
+            )SQL"
         );
     }
 
+    // Query 7
     void query7() {
         runQuery(
             7,
-            "Retrieve the names of individuals appearing "
-            "in both Student and Faculty.",
-            "SELECT DISTINCT S.StdFirstName, S.StdLastName "
-            "FROM Student7 S "
-            "INNER JOIN Faculty7 F "
-            "ON S.StdNo = F.FacNo;"
+            "Retrieve first and last names of individuals "
+            "appearing in both Student and Faculty.",
+            R"SQL(
+                SELECT S.StdFirstName, S.StdLastName
+                FROM Student7 S
+                INNER JOIN Faculty7 F
+                ON S.StdNo = F.FacNo
+                ORDER BY S.StdNo;
+            )SQL"
         );
     }
 
+    // Query 8
     void query8() {
         runQuery(
             8,
-            "Retrieve student numbers, names, and "
-            "number of selected courses.",
-            "SELECT S.StdNo, S.StdFirstName, "
-            "S.StdLastName, "
-            "COUNT(E.StdNo) AS NumberOfCourses "
-            "FROM Student7 S "
-            "LEFT JOIN Enrollment7 E "
-            "ON S.StdNo = E.StdNo "
-            "GROUP BY S.StdNo, S.StdFirstName, "
-            "S.StdLastName;"
+            "Retrieve student numbers, first and last names, "
+            "and number of selected courses.",
+            R"SQL(
+                SELECT S.StdNo,
+                       S.StdFirstName,
+                       S.StdLastName,
+                       COUNT(E.OfferNo) AS NumberOfCourses
+                FROM Student7 S
+                LEFT JOIN Enrollment7 E
+                ON S.StdNo = E.StdNo
+                GROUP BY S.StdNo,
+                         S.StdFirstName,
+                         S.StdLastName
+                ORDER BY S.StdNo;
+            )SQL"
         );
     }
 
+    // Query 9
     void query9() {
         runQuery(
             9,
-            "Retrieve the three highest-paid professors.",
-            "SELECT FacFirstName, FacLastName, FacSalary "
-            "FROM Faculty7 "
-            "ORDER BY FacSalary DESC, FacNo ASC "
-            "LIMIT 3;"
+            "Retrieve first and last names and salaries "
+            "of the three highest-paid professors.",
+            R"SQL(
+                SELECT FacFirstName,
+                       FacLastName,
+                       FacSalary
+                FROM Faculty7
+                ORDER BY FacSalary DESC, FacNo
+                LIMIT 3;
+            )SQL"
         );
     }
 
+    // Query 10
     void query10() {
-        cout << "10. Insert junior CS student ALICE SMITH "
-             << "and display the updated Student table.\n";
+        runQuery(
+            10,
+            "Insert junior CS student ALICE SMITH "
+            "and display the updated Student table.",
 
-        db.execute(
-            "INSERT INTO Student7 "
-            "(StdNo, StdFirstName, StdLastName, "
-            "StdCity, StdState, StdZip, StdMajor, "
-            "StdClass, StdGPA) "
-            "VALUES "
-            "('888-88-8888', 'ALICE', 'SMITH', "
-            "'TOPEKA', 'KS', '66610-1234', "
-            "'CS', 'JR', 3.85);"
+            "SELECT * FROM Student7 ORDER BY StdNo;",
+
+            R"SQL(
+                INSERT INTO Student7 (
+                    StdNo,
+                    StdFirstName,
+                    StdLastName,
+                    StdCity,
+                    StdState,
+                    StdZip,
+                    StdMajor,
+                    StdClass,
+                    StdGPA
+                )
+                VALUES (
+                    '888-88-8888',
+                    'ALICE',
+                    'SMITH',
+                    'TOPEKA',
+                    'KS',
+                    '66610-1234',
+                    'CS',
+                    'JR',
+                    3.85
+                );
+            )SQL"
         );
-
-        db.displayResults("SELECT * FROM Student7;");
     }
 
+    // Query 11
     void query11() {
         runQuery(
             11,
-            "Retrieve students who have no enrollment records.",
-            "SELECT S.* FROM Student7 S "
-            "WHERE NOT EXISTS ("
-            "SELECT 1 FROM Enrollment7 E "
-            "WHERE E.StdNo = S.StdNo);"
+            "Retrieve all student information for students "
+            "without enrollment records.",
+            R"SQL(
+                SELECT S.*
+                FROM Student7 S
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM Enrollment7 E
+                    WHERE E.StdNo = S.StdNo
+                )
+                ORDER BY S.StdNo;
+            )SQL"
         );
     }
 
+    // Query 12
     void query12() {
-        cout << "12. Update BOB NORBERT's city and Zip code "
-             << "and display the updated Student table.\n";
+        runQuery(
+            12,
+            "Update BOB NORBERT to Overland Park, KS, "
+            "and display the updated Student table.",
 
-        db.execute(
-            "UPDATE Student7 "
-            "SET StdCity = 'OVERLAND PARK', "
-            "StdZip = '66212' "
-            "WHERE StdFirstName = 'BOB' "
-            "AND StdLastName = 'NORBERT' "
-            "AND StdState = 'KS';"
+            "SELECT * FROM Student7 ORDER BY StdNo;",
+
+            R"SQL(
+                UPDATE Student7
+                SET StdCity = 'OVERLAND PARK',
+                    StdState = 'KS',
+                    StdZip = '66212'
+                WHERE StdNo = '124-56-7890'
+                AND StdFirstName = 'BOB'
+                AND StdLastName = 'NORBERT';
+            )SQL"
         );
-
-        db.displayResults("SELECT * FROM Student7;");
     }
 
-    // Execute all twelve queries in order
+    // Run all queries in order
     void runAllQueries() {
         query1();
         query2();
@@ -405,34 +677,42 @@ public:
 // Main program
 int main() {
     try {
-        string host = "tcp://127.0.0.1:3306";
-        string username = "root";
+        string host;
+        string user;
         string password;
-        string database = "school";
+        string schema;
 
-        cout << "Enter MySQL password: ";
+        cout << "MySQL host (Enter for localhost): ";
+        getline(cin, host);
+
+        if (host.empty()) {
+            host = "localhost";
+        }
+
+        cout << "MySQL username: ";
+        getline(cin, user);
+
+        cout << "MySQL password: ";
         getline(cin, password);
 
-        // Create database object
-        Database db(host, username, password, database);
+        cout << "Existing database name: ";
+        getline(cin, schema);
 
-        // Create and populate assignment tables
+        // Create database connection
+        Database db(host, user, password, schema);
+
+        // Create and populate tables
         TableManager tables(db);
-        tables.createTables("Assignment7Tables.sql");
+        tables.createTables();
 
-        // Execute all assignment queries
+        // Execute all twelve queries
         Assignment7 assignment(db);
         assignment.runAllQueries();
 
         cout << "All queries completed successfully.\n";
 
-    } catch (const sql::SQLException& e) {
-        cerr << "MySQL Error: " << e.what() << endl;
-        cerr << "Error Code: " << e.getErrorCode() << endl;
-        return 1;
-
     } catch (const exception& e) {
-        cerr << "Error: " << e.what() << endl;
+        cerr << "Error: " << e.what() << '\n';
         return 1;
     }
 
