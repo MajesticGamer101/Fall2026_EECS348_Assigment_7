@@ -14,7 +14,7 @@
 //   - Error messages on stderr if the connection or a query fails.
 // Collaborators: None
 // Other sources: Claude (Anthropic) generated this code.
-//                MySQL Connector/C++ documentation (dev.mysql.com)
+//                MySQL C API documentation (dev.mysql.com)
 // Author: Joseph Akins 
 // Creation date: 12/01/2026
 //
@@ -26,19 +26,15 @@
 // object, table-definition objects, a schema-builder object, query objects,
 // and a query-runner object. main() only wires them together.
 //
-// Uses MySQL Connector/C++ (the JDBC-style API in the cppconn headers).
+// Uses the MySQL C API (mysql.h).
 //
 // Build (Linux / EECS cycle servers):
-//   g++ -std=c++17 -o assignment8 Assigment7.cpp -lmysqlcppconn
+//   g++ -std=c++17 -o assignment8 Assigment7.cpp $(mysql_config --cflags --libs)
 // Run:
 //   ./assignment8
 //   (you will be prompted for host, username, password and database)
 
-#include <mysql_driver.h>
-#include <mysql_connection.h>
-#include <cppconn/statement.h>
-#include <cppconn/resultset.h>
-#include <cppconn/exception.h>
+#include <mysql.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -133,19 +129,20 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// MySqlConnection: owns the Connector/C++ connection. It is opened in the
-// constructor and closed automatically by unique_ptr, so it cannot leak.
+// MySqlConnection: owns the MYSQL handle from the MySQL C API. It is opened in
+// the constructor and closed automatically by unique_ptr, so it cannot leak.
 // ---------------------------------------------------------------------------
 class MySqlConnection {
 public:
-    explicit MySqlConnection(const ConnectionSettings& settings) {
-        try {
-            sql::mysql::MySQL_Driver* driver = sql::mysql::get_mysql_driver_instance();
-            std::string url = "tcp://" + settings.host + ":" + std::to_string(settings.port);
-            connection_.reset(driver->connect(url, settings.user, settings.password));
-            connection_->setSchema(settings.database);
-        } catch (const sql::SQLException& e) {
-            throw std::runtime_error(describe("Could not connect to MySQL", e));
+    explicit MySqlConnection(const ConnectionSettings& settings)
+        : connection_(mysql_init(nullptr), &mysql_close) {
+        if (!connection_) {
+            throw std::runtime_error("mysql_init failed (out of memory)");
+        }
+        if (!mysql_real_connect(connection_.get(), settings.host.c_str(), settings.user.c_str(),
+                                settings.password.c_str(), settings.database.c_str(),
+                                settings.port, nullptr, 0)) {
+            throw std::runtime_error(describe("Could not connect to MySQL"));
         }
     }
 
@@ -154,47 +151,59 @@ public:
 
     // Run a statement that does not return rows (CREATE, INSERT, UPDATE, ...).
     void execute(const std::string& sql) {
-        try {
-            std::unique_ptr<sql::Statement> statement(connection_->createStatement());
-            statement->execute(sql);
-        } catch (const sql::SQLException& e) {
-            throw std::runtime_error(describe("SQL error", e) + "\n  in statement: " + sql);
-        }
+        runQuery(sql);
+        // Discard any result set so the connection stays in sync.
+        MYSQL_RES* result = mysql_store_result(connection_.get());
+        if (result) mysql_free_result(result);
     }
 
     // Run a SELECT and copy its rows into a ResultTable.
     ResultTable select(const std::string& sql) {
-        try {
-            std::unique_ptr<sql::Statement> statement(connection_->createStatement());
-            std::unique_ptr<sql::ResultSet> result(statement->executeQuery(sql));
+        runQuery(sql);
 
-            ResultTable table;
-            sql::ResultSetMetaData* meta = result->getMetaData();  // owned by result
-            unsigned int columnCount = meta->getColumnCount();
-            for (unsigned int i = 1; i <= columnCount; ++i) {  // columns are 1-based
-                table.addColumn(meta->getColumnLabel(i));
-            }
+        std::unique_ptr<MYSQL_RES, decltype(&mysql_free_result)> result(
+            mysql_store_result(connection_.get()), &mysql_free_result);
 
-            while (result->next()) {
-                std::vector<std::string> cells;
-                for (unsigned int i = 1; i <= columnCount; ++i) {
-                    cells.emplace_back(result->isNull(i) ? std::string("NULL")
-                                                         : std::string(result->getString(i)));
-                }
-                table.addRow(cells);
+        ResultTable table;
+        if (!result) {
+            if (mysql_field_count(connection_.get()) != 0) {
+                throw std::runtime_error(describe("SQL error") + "\n  in statement: " + sql);
             }
-            return table;
-        } catch (const sql::SQLException& e) {
-            throw std::runtime_error(describe("SQL error", e) + "\n  in statement: " + sql);
+            return table;  // statement returned no result set
         }
+
+        unsigned int columnCount = mysql_num_fields(result.get());
+        MYSQL_FIELD* fields = mysql_fetch_fields(result.get());
+        for (unsigned int i = 0; i < columnCount; ++i) {
+            table.addColumn(fields[i].name);
+        }
+
+        MYSQL_ROW row;
+        while ((row = mysql_fetch_row(result.get())) != nullptr) {
+            unsigned long* lengths = mysql_fetch_lengths(result.get());
+            std::vector<std::string> cells;
+            for (unsigned int i = 0; i < columnCount; ++i) {
+                cells.emplace_back(row[i] ? std::string(row[i], lengths[i]) : std::string("NULL"));
+            }
+            table.addRow(cells);
+        }
+        return table;
     }
 
 private:
-    std::unique_ptr<sql::Connection> connection_;
+    std::unique_ptr<MYSQL, decltype(&mysql_close)> connection_;
 
-    static std::string describe(const std::string& prefix, const sql::SQLException& e) {
-        return prefix + ": " + e.what() + " (MySQL error code " +
-               std::to_string(e.getErrorCode()) + ", SQLState " + e.getSQLState() + ")";
+    void runQuery(const std::string& sql) {
+        if (mysql_real_query(connection_.get(), sql.c_str(),
+                             static_cast<unsigned long>(sql.size())) != 0) {
+            throw std::runtime_error(describe("SQL error") + "\n  in statement: " + sql);
+        }
+    }
+
+    std::string describe(const std::string& prefix) const {
+        return prefix + ": " + mysql_error(connection_.get()) + " (MySQL error code " +
+               std::to_string(mysql_errno(connection_.get())) + ", SQLState " +
+               mysql_sqlstate(connection_.get()) + ")";
     }
 };
 
