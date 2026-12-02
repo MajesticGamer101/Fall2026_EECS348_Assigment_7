@@ -1,4 +1,4 @@
-// Program: EECS 348 Assignment 8 (GenAI #1: Claude solution)
+// Program: EECS 348 Assignment 7 (GenAI #1: Claude solution)
 // Description: C++ program that connects to a MySQL database, creates the
 //   five Assignment 7 tables, and runs the twelve required SQL queries,
 //   printing each result as a table.
