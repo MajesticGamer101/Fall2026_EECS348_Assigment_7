@@ -1,5 +1,22 @@
-// EECS 348 - Assignment 8
-// GenAI #1: Claude (Anthropic)
+// Program: EECS 348 Assignment 8 (GenAI #1: Claude solution)
+// Description: C++ program that connects to a MySQL database, creates the
+//   five Assignment 7 tables, and runs the twelve required SQL queries,
+//   printing each result as a table.
+// Inputs:
+//   - Keyboard (stdin): MySQL host, username, password, and database name,
+//     entered at the prompts when the program starts.
+//   - No input files. The table definitions and rows for the five
+//     Assignment 7 tables are built into the program.
+// Outputs:
+//   - Console (stdout): a connection message, then for each of the 12
+//     queries its number, a description, and its results as a table.
+//   - Side effect: creates and fills the five tables in the given database.
+//   - Error messages on stderr if the connection or a query fails.
+// Collaborators: None
+// Other sources: Claude (Anthropic) generated this code.
+//                MySQL C API documentation (dev.mysql.com)
+// Author: Joseph Akins 
+// Creation date: 12/01/2026
 //
 // Creates the five Assignment 7 tables (suffixed with 7 so they do not clash
 // with the Lab 12 tables), then runs the twelve required queries and prints
@@ -20,8 +37,6 @@
 #include <algorithm>
 #include <iomanip>
 #include <iostream>
-#include <memory>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -380,7 +395,7 @@ public:
 
         queries_.emplace_back(4,
             "Retrieve all course numbers from the Offering table that were offered in Summer 2020.",
-            "SELECT CourseNo FROM Offering7 WHERE OffTerm = 'SUMMER' AND OffYear = 2020");
+            "SELECT DISTINCT CourseNo FROM Offering7 WHERE OffTerm = 'SUMMER' AND OffYear = 2020");
 
         queries_.emplace_back(5,
             "List the first and last names of all professors from the Faculty table who live in "
